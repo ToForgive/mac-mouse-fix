@@ -28,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSString *)manufacturer;
 - (int)nOfButtons;
 - (NSString *)description;
+- (void)deconfigure;
 
 
 //- (void)receiveOnlyButtonInput;

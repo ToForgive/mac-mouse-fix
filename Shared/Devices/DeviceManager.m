@@ -100,6 +100,7 @@ static NSMutableDictionary<NSNumber *, Device *> *_iohidToAttachedCache;
     
     for (Device *device in _attachedDevices) {
 //        [PointerSpeed deconfigureDevice:device.iohidDevice];
+        [device deconfigure];
     }
 }
 
@@ -286,6 +287,8 @@ static void handleDeviceRemoval(void *context, IOReturn result, void *sender, IO
         DDLogDebug("Device was removed but it wasn't attached to Mac Mouse Fix: %@", device);
         
     } else {
+
+        [attachedDevice deconfigure];
         
         /// Remove
         [_attachedDevices removeObject:attachedDevice];

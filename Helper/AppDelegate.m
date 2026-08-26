@@ -23,6 +23,7 @@
 - (void)applicationWillTerminate:(NSNotification *)notification {
     /// This doesn't seem to get called when the Helper is terminated through launchd.
     /// Instead we catch the `SIGTERM` UNIX signal.
+    [DeviceManager deconfigureDevices];
 }
 
 @end

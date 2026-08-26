@@ -21,6 +21,7 @@
 #import "MFMessagePort.h"
 #import "Mac_Mouse_Fix_Helper-Swift.h"
 #import "RemapSwizzler.h"
+#import "LogitechHIDPPButtonReceiver.h"
 
 @implementation Remap
 
@@ -95,6 +96,8 @@ static NSDictionary *_remaps;
         /// Log
         DDLogDebug("Set remaps to: %@", _remaps);
     }
+
+    [LogitechHIDPPButtonReceiver remapsDidChange];
 }
 
 #pragma mark - Reload

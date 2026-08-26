@@ -17,6 +17,7 @@
 #import "SharedUtility.h"
 #import <Cocoa/Cocoa.h>
 #import "Logging.h"
+#import "LogitechHIDPPButtonReceiver.h"
 
 /// Old notes: (basically all outdated as of 28.08.2024)
 ///     Consider refactoring:
@@ -34,6 +35,7 @@
 
 @implementation Device {
     int _nOfButtons;
+    LogitechHIDPPButtonReceiver *_logitechHIDPPButtonReceiver;
 }
 
 #pragma mark - Init
@@ -133,6 +135,14 @@
         
         /// Store result
         _nOfButtons = maxButtonNumber;
+
+        /// Some Logitech controls are only exposed through HID++ and therefore
+        /// don't appear among the normal HID button elements.
+        _logitechHIDPPButtonReceiver = [LogitechHIDPPButtonReceiver receiverWithIOHIDDevice:_iohidDevice
+                                                                                      owner:self];
+        if (_logitechHIDPPButtonReceiver != nil) {
+            _nOfButtons = MAX(_nOfButtons, 6);
+        }
         
 #if IS_HELPER
         
@@ -151,10 +161,16 @@
 }
 
 - (void)dealloc {
+    [self deconfigure];
     /// Note: `_iohidDevice` shouldn't really ever be NULL, but during the init it happens for some reason
     if (_iohidDevice != NULL) {
         CFRelease(_iohidDevice);
     }
+}
+
+- (void)deconfigure {
+    [_logitechHIDPPButtonReceiver deconfigure];
+    _logitechHIDPPButtonReceiver = nil;
 }
 
 #pragma mark - Input callbacks
