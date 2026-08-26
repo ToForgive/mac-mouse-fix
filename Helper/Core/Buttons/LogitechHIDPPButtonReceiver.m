@@ -7,6 +7,7 @@
 
 #import "LogitechHIDPPButtonReceiver.h"
 
+#import "ButtonInputReceiver.h"
 #import "Config.h"
 #import "Constants.h"
 #import "Device.h"
@@ -20,7 +21,9 @@
 static const uint8_t kHIDPPLongReportID = 0x11;
 enum { kHIDPPLongReportLength = 20 };
 static const uint8_t kHIDPPDirectDeviceIndex = 0xff;
-static const uint8_t kHIDPPSoftwareID = 0x0d;
+/// G HUB uses 0x0d. Use a different non-zero ID and still match the complete
+/// request header, since software IDs are only four bits and aren't globally leased.
+static const uint8_t kHIDPPSoftwareID = 0x0f;
 static const uint16_t kHIDPPReprogControlsFeatureID = 0x1b04;
 
 /// The normal HID report exposes middle/back/forward as buttons 3/4/5. The
@@ -71,8 +74,14 @@ typedef NS_ENUM(uint8_t, MFHIDPPPendingOperation) {
     BOOL _pendingDiversionValue;
     uint8_t _lastRequest[kHIDPPLongReportLength];
     NSUInteger _retryCount;
+    NSUInteger _requestSequence;
+    BOOL _retryRequestOnNextInput;
+    CFAbsoluteTime _retryNotBefore;
     CFAbsoluteTime _lastInputTime;
 }
+
+- (void)pendingRequestDidFail:(MFHIDPPPendingOperation)operation;
+- (BOOL)retryFailedRequestIfReadyAtTime:(CFAbsoluteTime)now;
 @end
 
 @implementation LogitechHIDPPButtonReceiver
@@ -144,9 +153,14 @@ static NSHashTable<LogitechHIDPPButtonReceiver *> *_receivers;
     }
 }
 
++ (void)buttonInputReceiverDidChange {
+    [self remapsDidChange];
+}
+
 - (void)deconfigure {
     if (_stopping) return;
     _stopping = YES;
+    _retryRequestOnNextInput = NO;
 
     IOHIDDeviceRegisterInputReportCallback(_iohidDevice,
                                            _inputBuffer,
@@ -166,6 +180,11 @@ static NSHashTable<LogitechHIDPPButtonReceiver *> *_receivers;
 #pragma mark - Capture decision
 
 + (BOOL)shouldCaptureSyntheticButton {
+    /// ButtonInputReceiver is the central switch controlled by SwitchMaster.
+    /// Following it keeps HID++ input disabled during the button kill switch,
+    /// lockdown, inactive user sessions, and other normal tap shutdowns.
+    if (![ButtonInputReceiver isRunning]) return NO;
+
     if (Remap.addModeIsEnabled) return YES;
 
     id remapsValue = [Config.shared.config objectForKey:kMFConfigKeyRemaps];
@@ -284,7 +303,9 @@ static void inputReportCallback(void *context,
     /// A normal mouse report after an idle period is also our wake signal. The
     /// device may have forgotten temporary diversion while asleep, so verify it.
     if (reportID != kHIDPPLongReportID) {
-        if (idleTime > 5.0 && _discoveryComplete && _targetControlID != 0 &&
+        if ([self retryFailedRequestIfReadyAtTime:now]) {
+            return;
+        } else if (idleTime > 5.0 && _discoveryComplete && _targetControlID != 0 &&
             _pendingOperation == MFHIDPPPendingOperationNone) {
             _reportingKnown = NO;
             [self requestReportingState];
@@ -320,20 +341,29 @@ static void inputReportCallback(void *context,
         return;
     }
 
-    /// Responses to our requests use the fixed non-zero software ID.
-    if (softwareID != kHIDPPSoftwareID) return;
-
     /// HID++ 2.0 error response: feature 0xff, followed by the original feature
-    /// and function/software byte. Clear the request and retry after activity.
-    if (featureIndex == 0xff && report[3] == _lastRequest[2] && report[4] == _lastRequest[3]) {
+    /// and function/software byte. This must be matched before interpreting
+    /// report[3] as the response's function/software byte.
+    if (_pendingOperation != MFHIDPPPendingOperationNone &&
+        featureIndex == 0xff && report[3] == _lastRequest[2] && report[4] == _lastRequest[3]) {
+        MFHIDPPPendingOperation operation = _pendingOperation;
         DDLogError("Logitech HID++ request failed. Error: 0x%02x", report[5]);
-        _pendingOperation = MFHIDPPPendingOperationNone;
+        [self pendingRequestDidFail:operation];
+        return;
+    }
+
+    /// Normal responses must match the complete feature/function/software
+    /// header of our pending request. Never let another HID++ client clear our
+    /// state merely because it happened to use the same four-bit software ID.
+    if (_pendingOperation == MFHIDPPPendingOperationNone ||
+        featureIndex != _lastRequest[2] || report[3] != _lastRequest[3]) {
         return;
     }
 
     MFHIDPPPendingOperation operation = _pendingOperation;
     _pendingOperation = MFHIDPPPendingOperationNone;
     _retryCount = 0;
+    _retryRequestOnNextInput = NO;
 
     switch (operation) {
         case MFHIDPPPendingOperationGetFeature: {
@@ -411,10 +441,13 @@ static void inputReportCallback(void *context,
 
     _pendingOperation = operation;
     _retryCount = 0;
+    _requestSequence++;
     [self writeLastRequestAndScheduleRetry];
 }
 
 - (void)writeLastRequestAndScheduleRetry {
+    MFHIDPPPendingOperation operation = _pendingOperation;
+    NSUInteger requestSequence = _requestSequence;
     IOReturn result = IOHIDDeviceSetReport(_iohidDevice,
                                            kIOHIDReportTypeOutput,
                                            kHIDPPLongReportID,
@@ -422,24 +455,59 @@ static void inputReportCallback(void *context,
                                            sizeof(_lastRequest));
     if (result != kIOReturnSuccess) {
         DDLogError("Logitech HID++ SetReport failed. Code: 0x%08x", result);
-        _pendingOperation = MFHIDPPPendingOperationNone;
+        [self pendingRequestDidFail:operation];
         return;
     }
 
-    MFHIDPPPendingOperation operation = _pendingOperation;
     __weak LogitechHIDPPButtonReceiver *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         LogitechHIDPPButtonReceiver *self = weakSelf;
-        if (self == nil || self->_stopping || self->_pendingOperation != operation) return;
+        if (self == nil || self->_stopping || self->_pendingOperation != operation ||
+            self->_requestSequence != requestSequence) return;
         if (self->_retryCount < 2) {
             self->_retryCount++;
             [self writeLastRequestAndScheduleRetry];
         } else {
             DDLogError("Logitech HID++ request timed out. Operation: %u", operation);
-            self->_pendingOperation = MFHIDPPPendingOperationNone;
+            [self pendingRequestDidFail:operation];
         }
     });
+}
+
+- (void)pendingRequestDidFail:(MFHIDPPPendingOperation)operation {
+    if (operation == MFHIDPPPendingOperationNone || _pendingOperation != operation) return;
+
+    _pendingOperation = MFHIDPPPendingOperationNone;
+    _retryCount = 0;
+
+    /// A reporting read/write failure leaves the actual diversion state
+    /// unknown. Read it back before trying to reconcile again.
+    if (operation == MFHIDPPPendingOperationGetReporting ||
+        operation == MFHIDPPPendingOperationSetReporting) {
+        _reportingKnown = NO;
+    }
+
+    /// Retry on subsequent physical input instead of spinning while the mouse
+    /// is asleep or disconnected. The small delay also bounds retries while a
+    /// device continuously reports input but rejects HID++ writes.
+    _retryRequestOnNextInput = YES;
+    _retryNotBefore = CFAbsoluteTimeGetCurrent() + 1.0;
+}
+
+- (BOOL)retryFailedRequestIfReadyAtTime:(CFAbsoluteTime)now {
+    if (!_retryRequestOnNextInput || now < _retryNotBefore ||
+        _pendingOperation != MFHIDPPPendingOperationNone) {
+        return NO;
+    }
+
+    _retryRequestOnNextInput = NO;
+    if (_discoveryComplete && _targetControlID != 0) {
+        [self requestReportingState];
+    } else {
+        [self startDiscovery];
+    }
+    return YES;
 }
 
 - (void)sendSetReporting:(BOOL)diverted trackResponse:(BOOL)trackResponse {

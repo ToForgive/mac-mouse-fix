@@ -23,6 +23,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// current remaps or Add Mode state.
 + (void)remapsDidChange;
 
+/// Keeps HID++ capture in sync with the central button-input event tap. This
+/// includes the button kill switch, inactive user sessions, and lockdown.
++ (void)buttonInputReceiverDidChange;
+
 /// Hands any diverted control back to the mouse firmware.
 - (void)deconfigure;
 

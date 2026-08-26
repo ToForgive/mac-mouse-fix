@@ -16,6 +16,7 @@
 #import "ModificationUtility.h"
 #import "HelperUtility.h"
 #import "GestureScrollSimulator.h"
+#import "LogitechHIDPPButtonReceiver.h"
 #import "Mac_Mouse_Fix_Helper-Swift.h"
 
 @implementation ButtonInputReceiver
@@ -36,12 +37,14 @@ static CFMachPortRef _eventTap;
 
 + (void)start {
     CGEventTapEnable(_eventTap, true);
+    [LogitechHIDPPButtonReceiver buttonInputReceiverDidChange];
 }
 + (void)stop {
     CGEventTapEnable(_eventTap, false);
+    [LogitechHIDPPButtonReceiver buttonInputReceiverDidChange];
 }
 + (BOOL)isRunning {
-    /// Only used for debug inspection at the time of writing. Shouldn't need it for anything else.
+    /// Also used by HID++-only button receivers to follow the central button-input state.
     return CGEventTapIsEnabled(_eventTap);
 }
 
@@ -90,6 +93,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         if (type == kCGEventTapDisabledByTimeout) {
             CGEventTapEnable(_eventTap, true);
         }
+        [LogitechHIDPPButtonReceiver buttonInputReceiverDidChange];
         return event;
     }
     
